@@ -1,5 +1,59 @@
 # Supplier S6 Excel import
 
+## S3 dependency integration
+
+The `feat/S6-supplier-excel-import` branch at `f3bd612` was based on `ad3c1ca`
+and did not include supplier persistence. Its S6 imports referred to the correct
+S3 paths, but those files and the supplier migration were absent from its tree.
+This produced TS2307 and cascading `unknown`/implicit-`any` diagnostics in the
+database import tests. The files were not renamed or exported under other names.
+
+Integrate existing S3 commit `7376155` (`feat(supplier): persist suppliers with
+database-backed duplicate rules (S3)`), which is the S3 implementation merged by
+PR #284 at `07fc001` on the available S2 branch. Its sources are:
+
+- `src/modules/supplier/infrastructure/persistence/drizzle-supplier.repository.ts`
+  exporting `DrizzleSupplierRepository`;
+- `src/modules/supplier/infrastructure/persistence/supplier.schema.ts` exporting
+  `suppliers`, with the existing mapper and module-owned database constraints;
+- generated migration `drizzle/0010_supreme_kang.sql`, its original snapshot and
+  journal entry, plus the schema tooling export;
+- existing create/update conflict translation, test doubles and persistence tests.
+
+Paths above are relative to `apps/backend`. The parallel S3 commit `957dab0` has
+another schema and another migration numbered 0010; do not combine those two S3
+implementations. This repair imports the complete existing `7376155` changes
+without rewriting its generated migration artifacts or duplicating its adapter.
+
+`DrizzleSupplierRepository.findByTenant()` implements the supplier port's
+`Promise<readonly Loaded<Supplier>[]>` return type. With that module restored,
+the generic tenant-scope callback infers `stored` as `readonly Loaded<Supplier>[]`
+and each `stored.map()` element as `Loaded<Supplier>`. The schema's inferred
+select type likewise restores Drizzle query result typing. The S6 test code needs
+no casts, `any`, ignored diagnostics, or altered assertions to compile.
+
+The integration was applied with `git cherry-pick --no-commit 7376155` after
+confirming a clean working tree. HEAD and all S6 source/test files were preserved;
+no commit or push is part of this repair.
+
+Verification after integrating this dependency:
+
+- `pnpm --filter @accounting-saas/backend typecheck`: passed; all original TS2307,
+  TS18046 and TS7006 diagnostics are resolved with the S6 test assertions unchanged.
+- `pnpm verify`: all five gates passed (typecheck, lint, dependency boundaries,
+  workspace tests and production builds), in 2m 18s. The default backend run
+  passed 2,008 tests and skipped 163 infrastructure-dependent tests. Lint has
+  only the two pre-existing frontend navigation warnings and no errors.
+- A separate `MYSQL_INTEGRATION=1` run passed **17 files / 157 tests**, covering
+  the supplier application, HTTP API, archive checks, S3 persistence, S6 import
+  persistence, module boundaries and shared framework independence. It applied
+  the existing migrations to an isolated MySQL 8.4 database and verified real
+  supplier/audit rollback, tenant isolation and independent row commits.
+- `pnpm --filter @accounting-saas/backend db:check`: passed. The integrated S3
+  files were compared against `7376155` and match that commit exactly, including
+  the generated migration and metadata. No Husky files or S6 importer/test files
+  were changed, and no verification hook was bypassed.
+
 Sample workbook: [supplier-import.xlsx](../samples/supplier-import.xlsx).
 Regenerate from the root with `node docs/samples/generate-supplier-import-sample.mjs`.
 
@@ -163,7 +217,8 @@ with a staging runner and injects an audit failure to prove independent commits
 and atomic rollback. Database integration coverage is separate and opt-in with
 `MYSQL_INTEGRATION=1`; skipped database tests are not evidence of database success.
 
-Verification on December 3, 2026:
+Original S6 working-tree verification on December 3, 2026, before the branch
+dependency recovery documented above:
 
 - Final `pnpm verify`: **all five gates passed** (typecheck, lint, dependency
   boundaries, workspace tests, production builds), in 2m 14s. The default backend
