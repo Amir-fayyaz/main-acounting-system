@@ -78,6 +78,9 @@ catalog:
 
   # --- Scripts / runners ---------------------------------------------------
   tsx: '^4.23.15'
+  # Supplier XLSX import (backend only; reviewed S6 dependency)
+  exceljs: '4.4.0'
+  saxes: '5.0.1'
 
 allowBuilds:
   '@parcel/watcher': true

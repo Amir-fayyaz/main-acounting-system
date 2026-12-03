@@ -19,6 +19,7 @@ import { AuthorizationModule } from './modules/identity/infrastructure/authoriza
 import { UserModule } from './modules/identity/infrastructure/user.module.js';
 import { MembershipModule } from './modules/identity/infrastructure/membership.module.js';
 import { RoleModule } from './modules/identity/infrastructure/role.module.js';
+import { SupplierModule } from './modules/supplier/infrastructure/supplier.module.js';
 
 /**
  * Root module of the modular monolith.
@@ -82,6 +83,7 @@ import { RoleModule } from './modules/identity/infrastructure/role.module.js';
     AuthorizationModule,
     AuditModule,
     AccountingModule,
+    SupplierModule,
   ],
   providers: [
     {
