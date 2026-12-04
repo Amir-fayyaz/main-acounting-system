@@ -158,13 +158,48 @@ map to HTTP **422** while their codes are preserved in the response:
 The module-level consumer guide, including the full usage example, is
 `src/modules/accounting/README.md`.
 
-## Items (INV-001.1)
+## Items (INV-001)
 
-The inventory module contains the item domain model. V1 units are `piece`,
-`kilogram`, `gram`, `meter`, `liter`, `box` and `pack`, defined once in
+The inventory module contains the item domain model, persistence adapter,
+and in-memory test double. V1 units are `piece`, `kilogram`, `gram`, `meter`,
+`liter`, `box` and `pack`, defined once in
 `src/modules/inventory/domain/value-objects/unit-of-measure.ts`. An item's unit
 is fixed at creation; `assertUnitUnchanged` refuses changes with
 `ITEM_UNIT_IMMUTABLE`.
+
+### Persistence (INV-001.2)
+
+The `items` table (`drizzle/0010_eminent_thunderbird.sql`) carries:
+
+- **Unique constraints:** `(tenant_id, code)` and `(tenant_id, barcode)` —
+  MySQL treats `NULL` as distinct, so multiple items without a barcode are
+  allowed while any two items with the same barcode conflict.
+- **CHECK constraints:** `status IN ('active','inactive')` and
+  `unit IN ('piece','kilogram','gram','meter','liter','box','pack')` — VARCHAR
+  - CHECK (not ENUM) so invalid values produce deterministic
+    `ER_CHECK_CONSTRAINT_VIOLATED` (3819).
+- **Indexes:** `(tenant_id, normalized_name)` for tenant-scoped search,
+  `(tenant_id, status)` for status filtering.
+- **Optimistic concurrency:** `revision INT` column; the adapter's update is a
+  compare-and-swap (`WHERE revision = expected`), stale writes get
+  `PersistenceError(CONFLICT)`.
+
+Collations: `code` → `utf8mb4_0900_as_ci` (case-insensitive, accent-sensitive),
+`barcode`/`normalized_name` → `utf8mb4_bin` (binary, case-significant).
+
+The adapter translates MySQL `ER_DUP_ENTRY` into
+`PersistenceError(CONFLICT)` with `ItemCodeDuplicateError` or
+`ItemBarcodeDuplicateError` as cause; `ER_CHECK_CONSTRAINT_VIOLATED` into
+`REJECTED`. Driver text never leaks (`PersistenceError.toJSON` excludes cause).
+
+Persian search uses the shared normalizer (`normalizePersianSearch`) from
+`shared/text/persian-search.ts`. Ranking: exact → prefix → contains.
+Prefix search uses the B-tree index; contains is a tenant-filtered scan.
+
+Teardown: integration tests delete only their own rows; never drop tables
+or touch the migration journal.
+
+### Domain rules (INV-001.1)
 
 Creation requires the existing items and an injected normalization policy.
 Codes and present barcodes must be unique within the tenant, including inactive
@@ -173,9 +208,6 @@ requires explicit confirmation before creation. Tenant identity and all times
 are explicit domain inputs. Deactivation preserves the record; `assertActive`
 refuses new operations on an inactive item with `ITEM_INACTIVE`.
 
-The normalizer is a function contract awaiting PUR-001 S2 wiring; inventory does
-not implement Persian normalization. Public lookup/search contracts, persistence,
-audit, use cases, API and import are delivered by the later INV-001 sub-issues.
 See `src/modules/inventory/README.md` for the domain decisions and the reusable
 fixture at `test/support/item-fixture.ts`.
 
