@@ -13,12 +13,26 @@ import type {
   ItemDuplicatePolicy,
   ItemDuplicateRecord,
 } from '../policies/item-duplicate.policy.js';
-import type { ItemCode } from '../value-objects/item-code.js';
-import type { ItemName } from '../value-objects/item-name.js';
-import type { ItemBarcode } from '../value-objects/item-barcode.js';
-import type { UnitOfMeasure } from '../value-objects/unit-of-measure.js';
+import { ItemCode } from '../value-objects/item-code.js';
+import { ItemName } from '../value-objects/item-name.js';
+import { ItemBarcode } from '../value-objects/item-barcode.js';
+import { UnitOfMeasure } from '../value-objects/unit-of-measure.js';
 
 export type ItemStatus = 'active' | 'inactive';
+
+export interface ItemSnapshot {
+  readonly id: string;
+  readonly tenantId: string;
+  readonly code: string;
+  readonly name: string;
+  readonly normalizedName: string;
+  readonly unit: string;
+  readonly barcode?: string;
+  readonly description?: string;
+  readonly status: ItemStatus;
+  readonly createdAt: DateTime;
+  readonly updatedAt: DateTime;
+}
 
 export interface CreateItemInput {
   readonly id?: EntityId;
@@ -119,5 +133,45 @@ export class Item {
     this._status = 'active';
     this._updatedAt = now;
     return Result.ok(undefined);
+  }
+
+  /**
+   * Rebuilds an Item from stored state, re-validating every value object.
+   * Bypasses the duplicate policy (storage is the source of truth).
+   */
+  public static rehydrate(snapshot: ItemSnapshot): Item {
+    const item = new Item(
+      EntityId.from(snapshot.id),
+      EntityId.from(snapshot.tenantId),
+      ItemCode.create(snapshot.code).valueOrThrow(),
+      ItemName.create(snapshot.name).valueOrThrow(),
+      snapshot.normalizedName,
+      UnitOfMeasure.create(snapshot.unit).valueOrThrow(),
+      snapshot.barcode !== undefined
+        ? ItemBarcode.create(snapshot.barcode).valueOrThrow()
+        : undefined,
+      snapshot.description,
+      snapshot.createdAt,
+    );
+    item._status = snapshot.status;
+    item._updatedAt = snapshot.updatedAt;
+    return item;
+  }
+
+  /** Returns the plain state for storage and mapping. */
+  public snapshot(): ItemSnapshot {
+    return {
+      id: this.id.value,
+      tenantId: this.tenantId.value,
+      code: this.code.value,
+      name: this.name.value,
+      normalizedName: this.normalizedName,
+      unit: this._unit.value,
+      barcode: this.barcode?.value,
+      description: this.description,
+      status: this._status,
+      createdAt: this.createdAt,
+      updatedAt: this._updatedAt,
+    };
   }
 }

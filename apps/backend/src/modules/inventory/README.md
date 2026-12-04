@@ -1,10 +1,9 @@
-# Inventory Domain: Items (INV-001.1)
+# Inventory: Items (INV-001)
 
-This sub-issue delivers the item domain only. Persistence, revisions, use cases,
-audit, public lookup contracts, API and imports belong to the remaining INV-001
-sub-issues. No legacy item implementation is used.
+This module delivers the item domain model (INV-001.1), persistence adapter (INV-001.2),
+in-memory test double, and integration tests. No legacy item implementation is used.
 
-## Decisions
+## Domain Decisions (INV-001.1)
 
 - V1 units are the seven codes explicitly proposed in INV-001: `piece`,
   `kilogram`, `gram`, `meter`, `liter`, `box`, `pack`. `ITEM_UNITS` in
@@ -23,7 +22,7 @@ sub-issues. No legacy item implementation is used.
   `confirmPossibleDuplicate: true` permits a name match; confirmation never
   overrides a code or barcode conflict. Other tenants are ignored by the rule.
 - `ItemNameNormalizer` is an injected function contract, matching PUR-001's
-  domain pattern. PUR-001 S2 must supply the shared Persian implementation when
+  domain pattern. PUR-001 S2 supplies the shared Persian implementation when
   application wiring is added. Only tests contain a simple normalization stub;
   inventory implements no normalization algorithm.
 - Tenant identity is an explicit shared `EntityId`, so UUID spelling cannot
@@ -32,18 +31,119 @@ sub-issues. No legacy item implementation is used.
   returns `ITEM_INACTIVE` for use in future operation/lookup boundaries.
   Repeated transitions return `ITEM_ALREADY_ACTIVE` or `ITEM_ALREADY_INACTIVE`
   without changing timestamps. No deletion operation exists.
+- Expected failures use `Result` and `DomainError`, including value validation.
+  Missing the mandatory existing-item array is a programming contract violation,
+  reported as `InvalidPrimitiveError`. Domain errors carry no HTTP dependency;
+  categories support the central error mapping in the later presentation issue.
 
-Expected failures use `Result` and `DomainError`, including value validation.
-Missing the mandatory existing-item array is a programming contract violation,
-reported as `InvalidPrimitiveError`. Domain errors carry no HTTP dependency;
-categories support the central error mapping in the later presentation issue.
+## Persistence Decisions (INV-001.2)
+
+### Table Schema (`items`)
+
+| Column            | Type         | Constraints                       |
+| ----------------- | ------------ | --------------------------------- |
+| `id`              | VARCHAR(64)  | PRIMARY KEY                       |
+| `tenant_id`       | VARCHAR(64)  | NOT NULL                          |
+| `code`            | VARCHAR(50)  | NOT NULL, `utf8mb4_0900_as_ci`    |
+| `name`            | VARCHAR(200) | NOT NULL                          |
+| `normalized_name` | VARCHAR(200) | NOT NULL, `utf8mb4_bin`           |
+| `unit`            | VARCHAR(20)  | NOT NULL, `utf8mb4_bin`           |
+| `barcode`         | VARCHAR(100) | NULL, `utf8mb4_bin`               |
+| `description`     | TEXT         | NULL                              |
+| `status`          | VARCHAR(16)  | NOT NULL, `utf8mb4_bin`           |
+| `revision`        | INT          | NOT NULL (optimistic concurrency) |
+| `created_at`      | DATETIME(3)  | NOT NULL                          |
+| `updated_at`      | DATETIME(3)  | NOT NULL                          |
+
+### Constraints
+
+- `UNIQUE (tenant_id, code)` — one code per company.
+- `UNIQUE (tenant_id, barcode)` — one barcode per company when present.
+  **MySQL has no partial indexes**; `NULL` values are distinct in a unique
+  index, so multiple items with no barcode are allowed per tenant.
+- `CHECK (status IN ('active','inactive'))` — VARCHAR + CHECK (not ENUM) so
+  invalid values raise `ER_CHECK_CONSTRAINT_VIOLATED` (3819) deterministically,
+  not `ER_DATA_TRUNCATED`.
+- `CHECK (unit IN ('piece','kilogram','gram','meter','liter','box','pack'))`
+  — same rationale.
+
+### Indexes
+
+- `items_tenant_normalized_name_idx (tenant_id, normalized_name)` — search probe.
+- `items_tenant_status_idx (tenant_id, status)` — status filtering.
+
+### Collations (correctness, not cosmetics)
+
+- `code`: `utf8mb4_0900_as_ci` — case-insensitive (matches `ItemCode.equals`
+  which lowercases) but **accent-sensitive** (`CAFÉ` ≠ `CAFE`).
+- `barcode`: `utf8mb4_bin` — opaque text, case-significant, leading-zero
+  preserving.
+- `normalized_name`: `utf8mb4_bin` — already lowercased and canonicalized by
+  the shared Persian normalizer; byte-exact comparison is correct.
+- `unit`, `status`: `utf8mb4_bin` — strict CHECK behaviour.
+
+Drizzle 0.45.3 has no column-level collation support; collations are declared
+in the generated migration `drizzle/0010_eminent_thunderbird.sql` and in the
+module's idempotent `ITEM_DDL`.
+
+### Error Translation
+
+The adapter translates MySQL driver errors:
+
+| MySQL Error                    | Constraint                    | Translated To                                                  |
+| ------------------------------ | ----------------------------- | -------------------------------------------------------------- |
+| `ER_DUP_ENTRY`                 | `items_tenant_code_unique`    | `PersistenceError(CONFLICT, cause: ItemCodeDuplicateError)`    |
+| `ER_DUP_ENTRY`                 | `items_tenant_barcode_unique` | `PersistenceError(CONFLICT, cause: ItemBarcodeDuplicateError)` |
+| `ER_CHECK_CONSTRAINT_VIOLATED` | `items_unit_check`            | `PersistenceError(REJECTED, cause: ItemUnitInvalidError)`      |
+| `ER_CHECK_CONSTRAINT_VIOLATED` | `items_status_check`          | `PersistenceError(REJECTED, internal cause)`                   |
+
+Driver text never leaks (`PersistenceError.toJSON` excludes `cause`).
+
+### Optimistic Concurrency
+
+`revision` column. The adapter's `update()` is a compare-and-swap:
+
+```sql
+UPDATE items SET ..., revision = expected + 1
+WHERE id = ? AND revision = expected AND tenant_id = tenantEq(tenant_id)
+```
+
+Stale revision → `staleRevisionConflict('ItemRepository.update', expected)`.
+
+### Search
+
+Uses shared `normalizePersianSearch` from `shared/text/persian-search.ts`
+(PUR-001 S2). Ranking: exact normalized match → prefix `LIKE 'q%'` →
+contains `LIKE '%q%'`. Tenant-scoped, ordered by `code`, paginated.
+
+**Honest note:** Prefix search uses the B-tree index on
+`(tenant_id, normalized_name)`. Contains search (`LIKE '%q%'`) cannot use the
+index and falls back to a tenant-filtered scan. FULLTEXT/ngram is out of scope.
+
+### Rollback Plan
+
+`ITEM_DOWN_DDL = ['DROP TABLE IF EXISTS `items`']`. Proven by an integration
+test that applies the up DDL, seeds a row, drops the table, and re-applies the
+up DDL. At this stage `items` holds reference data only (no financial history,
+no cross-module references), so a table drop is a recoverable reversal. Once
+warehouse movements reference items, removal becomes `status = 'inactive'`,
+never a table drop.
+
+### Teardown Policy
+
+Integration tests delete only their own rows (by tenant id). They **never**
+drop tables or touch the migration journal.
 
 ## Tests
 
-`test/support/item-fixture.ts` builds real domain objects for later purchase and
-inventory tests. Aggregate/policy tests live at the inventory module root so
-the reusable test fixture stays outside the production domain's import boundary.
-
 ```sh
+# Unit tests (domain, application, in-memory adapter)
 pnpm --filter @accounting-saas/backend test src/modules/inventory
+
+# Integration tests (requires MySQL)
+MYSQL_INTEGRATION=1 pnpm --filter @accounting-saas/backend test test/item-persistence.e2e-spec.ts
 ```
+
+Domain/policy tests live at the inventory module root so the reusable test
+fixture at `test/support/item-fixture.ts` stays outside the production domain's
+import boundary.
