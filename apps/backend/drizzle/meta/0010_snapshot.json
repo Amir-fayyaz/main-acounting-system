@@ -1,7 +1,7 @@
 {
   "version": "5",
   "dialect": "mysql",
-  "id": "173da876-a0b8-4df5-b503-5be3f2a878bb",
+  "id": "84f2e50d-5e62-4b20-aa90-cff605abf06a",
   "prevId": "ba7e2cf4-2a77-423e-84dd-f06f74f66908",
   "tables": {
     "tenants": {
@@ -1444,8 +1444,8 @@
       },
       "checkConstraint": {}
     },
-    "suppliers": {
-      "name": "suppliers",
+    "items": {
+      "name": "items",
       "columns": {
         "id": {
           "name": "id",
@@ -1463,7 +1463,7 @@
         },
         "code": {
           "name": "code",
-          "type": "varchar(50) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_as_ci",
+          "type": "varchar(50)",
           "primaryKey": false,
           "notNull": true,
           "autoincrement": false
@@ -1477,28 +1477,35 @@
         },
         "normalized_name": {
           "name": "normalized_name",
-          "type": "varchar(600) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin",
+          "type": "varchar(200)",
           "primaryKey": false,
           "notNull": true,
           "autoincrement": false
         },
-        "identification_number": {
-          "name": "identification_number",
-          "type": "varchar(50)",
+        "unit": {
+          "name": "unit",
+          "type": "varchar(20)",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false
+        },
+        "barcode": {
+          "name": "barcode",
+          "type": "varchar(100)",
           "primaryKey": false,
           "notNull": false,
           "autoincrement": false
         },
-        "contact_info": {
-          "name": "contact_info",
-          "type": "json",
+        "description": {
+          "name": "description",
+          "type": "varchar(2000)",
           "primaryKey": false,
           "notNull": false,
           "autoincrement": false
         },
         "status": {
           "name": "status",
-          "type": "varchar(8)",
+          "type": "varchar(16)",
           "primaryKey": false,
           "notNull": true,
           "autoincrement": false
@@ -1526,37 +1533,42 @@
         }
       },
       "indexes": {
-        "suppliers_tenant_normalized_name_index": {
-          "name": "suppliers_tenant_normalized_name_index",
+        "items_tenant_normalized_name_idx": {
+          "name": "items_tenant_normalized_name_idx",
           "columns": ["tenant_id", "normalized_name"],
+          "isUnique": false
+        },
+        "items_tenant_status_idx": {
+          "name": "items_tenant_status_idx",
+          "columns": ["tenant_id", "status"],
           "isUnique": false
         }
       },
       "foreignKeys": {},
       "compositePrimaryKeys": {
-        "suppliers_id": {
-          "name": "suppliers_id",
+        "items_id": {
+          "name": "items_id",
           "columns": ["id"]
         }
       },
       "uniqueConstraints": {
-        "suppliers_tenant_code_unique": {
-          "name": "suppliers_tenant_code_unique",
+        "items_tenant_code_unique": {
+          "name": "items_tenant_code_unique",
           "columns": ["tenant_id", "code"]
         },
-        "suppliers_tenant_identification_unique": {
-          "name": "suppliers_tenant_identification_unique",
-          "columns": ["tenant_id", "identification_number"]
+        "items_tenant_barcode_unique": {
+          "name": "items_tenant_barcode_unique",
+          "columns": ["tenant_id", "barcode"]
         }
       },
       "checkConstraint": {
-        "suppliers_status_check": {
-          "name": "suppliers_status_check",
-          "value": "BINARY `status` IN ('active', 'inactive')"
+        "items_status_check": {
+          "name": "items_status_check",
+          "value": "status IN ('active','inactive')"
         },
-        "suppliers_revision_check": {
-          "name": "suppliers_revision_check",
-          "value": "`revision` >= 1"
+        "items_unit_check": {
+          "name": "items_unit_check",
+          "value": "unit IN ('piece','kilogram','gram','meter','liter','box','pack')"
         }
       }
     }
