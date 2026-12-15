@@ -64,6 +64,16 @@ import {
 } from './support/role-doubles.js';
 import { InMemoryUserRepository } from './support/user-doubles.js';
 import { InMemorySupplierRepository } from './support/supplier-doubles.js';
+import { ImportSuppliersUseCase } from '../src/modules/supplier/application/use-cases/import-suppliers.use-case.js';
+import {
+  ExcelJsSupplierImportParser,
+  XLSX_MIME_TYPE,
+} from '../src/modules/supplier/infrastructure/import/exceljs-supplier-import.parser.js';
+import { ManualSupplierImportValidator } from '../src/modules/supplier/presentation/import/supplier-import.validator.js';
+import { SupplierImportController } from '../src/modules/supplier/presentation/controllers/supplier-import.controller.js';
+import { supplierWorkbook } from './support/supplier-import-workbook.js';
+import { SupplierIdentityAuthorizationAdapter } from '../src/modules/supplier/infrastructure/supplier-identity-authorization.adapter.js';
+import type { Authorization } from '../src/modules/identity/application/ports/authorization.port.js';
 
 /**
  * End-to-end integration test suite for the Supplier REST API (S5; Issue #247).
@@ -115,7 +125,7 @@ async function createHarness(): Promise<Harness> {
 
   const moduleRef = await Test.createTestingModule({
     imports: [AppConfigModule],
-    controllers: [SuppliersController],
+    controllers: [SuppliersController, SupplierImportController],
     providers: [
       { provide: USER_REPOSITORY, useValue: users },
       { provide: MEMBERSHIP_REPOSITORY, useValue: memberships },
@@ -157,6 +167,19 @@ async function createHarness(): Promise<Harness> {
       {
         provide: GetSupplierByIdUseCase,
         useFactory: () => new GetSupplierByIdUseCase(suppliers),
+      },
+      {
+        provide: ImportSuppliersUseCase,
+        useFactory: (authorization: Authorization) => {
+          const supplierAuthorization = new SupplierIdentityAuthorizationAdapter(authorization);
+          return new ImportSuppliersUseCase(
+            new ExcelJsSupplierImportParser(),
+            new ManualSupplierImportValidator(),
+            new CreateSupplierUseCase(suppliers, supplierAuthorization, audit, boundary),
+            supplierAuthorization,
+          );
+        },
+        inject: [AUTHORIZATION],
       },
       {
         provide: UpdateSupplierUseCase,
@@ -267,6 +290,181 @@ describe('Supplier API (e2e)', () => {
 
     return { userId: user.id.value, token: rawToken };
   }
+
+  describe('S6 XLSX import', () => {
+    const upload = (
+      company: Company,
+      bytes: Buffer,
+      name = 'suppliers.xlsx',
+      mime = XLSX_MIME_TYPE,
+    ) =>
+      request(server())
+        .post(`/api/v1/tenants/${company.tenantId}/suppliers/import`)
+        .set('authorization', `Bearer ${company.token}`)
+        .attach('file', bytes, { filename: name, contentType: mime });
+
+    it('creates every valid row, audits each, and preserves leading zeroes', async () => {
+      const company = seedCompany();
+      const response = await upload(
+        company,
+        await supplierWorkbook([
+          ['001', 'شرکت اول', '۰۰۱۲۳', '0210000', 'test@example.com', 'تهران', '001122'],
+          ['002', 'شرکت دوم'],
+        ]),
+      ).expect(200);
+      expect(response.body.summary).toEqual({
+        total: 2,
+        created: 2,
+        invalid: 0,
+        duplicateInFile: 0,
+        duplicateExisting: 0,
+      });
+      expect(response.body.rows).toMatchObject([
+        { rowNumber: 2, status: 'created' },
+        { rowNumber: 3, status: 'created' },
+      ]);
+      const suppliers = await harness.suppliers.findByTenant(company.tenantId);
+      expect(suppliers).toHaveLength(2);
+      expect(suppliers[0]!.aggregate.snapshot()).toMatchObject({
+        code: '001',
+        identificationNumber: '00123',
+        contactInfo: { phone: '0210000', postalCode: '001122' },
+      });
+      const ids = new Set(suppliers.map((row) => row.aggregate.id.value));
+      expect(
+        harness.audit.recorded.filter(
+          (entry) => entry.action === 'supplier.create' && ids.has(entry.target!.id),
+        ),
+      ).toHaveLength(2);
+    });
+
+    it('reports invalid, in-file, existing hard and name duplicates while creating later valid rows', async () => {
+      const company = seedCompany();
+      await request(server())
+        .post(`/api/v1/tenants/${company.tenantId}/suppliers`)
+        .set('authorization', `Bearer ${company.token}`)
+        .send({ code: 'EXIST', name: 'بازرگانی موجود', identificationNumber: '123' })
+        .expect(201);
+      const response = await upload(
+        company,
+        await supplierWorkbook([
+          ['FIRST', 'New first', '100'],
+          ['BAD', ' ', 'bad-id'],
+          ['first', 'Repeated code', '101'],
+          ['ID', 'Existing ID', '۱۲۳'],
+          ['NAME', 'بازرگاني موجود', '102'],
+          ['exist', 'Existing code', '103'],
+          [],
+          ['LAST', 'New last', '104'],
+        ]),
+      ).expect(200);
+      expect(response.body.summary).toEqual({
+        total: 7,
+        created: 2,
+        invalid: 1,
+        duplicateInFile: 1,
+        duplicateExisting: 3,
+      });
+      expect(response.body.rows).toMatchObject([
+        { rowNumber: 2, status: 'created' },
+        { rowNumber: 3, status: 'invalid' },
+        {
+          rowNumber: 4,
+          status: 'duplicate_in_file',
+          reasons: [{ code: 'SUPPLIER_CODE_DUPLICATE', duplicateOfRowNumber: 2 }],
+        },
+        {
+          rowNumber: 5,
+          status: 'duplicate_existing',
+          reasons: [{ code: 'SUPPLIER_IDENTIFICATION_DUPLICATE' }],
+        },
+        {
+          rowNumber: 6,
+          status: 'duplicate_existing',
+          reasons: [{ code: 'SUPPLIER_NAME_CONFIRMATION_REQUIRED' }],
+        },
+        {
+          rowNumber: 7,
+          status: 'duplicate_existing',
+          reasons: [{ code: 'SUPPLIER_CODE_DUPLICATE' }],
+        },
+        { rowNumber: 9, status: 'created' },
+      ]);
+      const rows = await harness.suppliers.findByTenant(company.tenantId);
+      expect(rows).toHaveLength(3);
+      expect(rows.find((row) => row.aggregate.code.value === 'EXIST')!.revision.value).toBe(1);
+    });
+
+    it('rejects empty, wrong-type, oversized, and over-row-limit files on the server', async () => {
+      const company = seedCompany();
+      expect((await upload(company, await supplierWorkbook([])).expect(422)).body.error.code).toBe(
+        'SUPPLIER_IMPORT_EMPTY_FILE',
+      );
+      expect(
+        (await upload(company, Buffer.from('bad'), 'data.csv', 'text/csv').expect(415)).body.error
+          .code,
+      ).toBe('SUPPLIER_IMPORT_UNSUPPORTED_TYPE');
+      expect(
+        (await upload(company, Buffer.alloc(2 * 1024 * 1024 + 1)).expect(413)).body.error.code,
+      ).toBe('SUPPLIER_IMPORT_FILE_TOO_LARGE');
+      expect(
+        (
+          await upload(
+            company,
+            await supplierWorkbook(
+              Array.from({ length: 1001 }, (_, index) => [`C${index}`, `Name ${index}`]),
+            ),
+          ).expect(422)
+        ).body.error.code,
+      ).toBe('SUPPLIER_IMPORT_ROW_LIMIT');
+      expect(await harness.suppliers.findByTenant(company.tenantId)).toHaveLength(0);
+    });
+
+    it('validates later file structure and rejects tenant columns before any supplier write', async () => {
+      const company = seedCompany();
+      for (const configure of [
+        (book: import('exceljs').Workbook) => {
+          book.worksheets[0]!.getCell('B3').value = { formula: '1+1' };
+        },
+        (book: import('exceljs').Workbook) => {
+          book.worksheets[0]!.getCell('H1').value = 'tenantId';
+          book.worksheets[0]!.getCell('H2').value = randomUUID();
+        },
+      ])
+        await upload(
+          company,
+          await supplierWorkbook([['VALID', 'Must not be written']], configure),
+        ).expect(422);
+      expect(await harness.suppliers.findByTenant(company.tenantId)).toHaveLength(0);
+      await request(server())
+        .post(`/api/v1/tenants/${company.tenantId}/suppliers/import`)
+        .set('authorization', `Bearer ${company.token}`)
+        .field('tenantId', randomUUID())
+        .attach('file', await supplierWorkbook([['VALID', 'Must not be written']]), {
+          filename: 'suppliers.xlsx',
+          contentType: XLSX_MIME_TYPE,
+        })
+        .expect(400);
+      expect(await harness.suppliers.findByTenant(company.tenantId)).toHaveLength(0);
+    });
+
+    it('isolates duplicates by tenant and rejects missing credentials, read-only access, and foreign tenant access', async () => {
+      const first = seedCompany();
+      const second = seedCompany();
+      const bytes = await supplierWorkbook([['SAME', 'Same name', '001']]);
+      await upload(first, bytes).expect(200);
+      expect((await upload(second, bytes).expect(200)).body.summary.created).toBe(1);
+      expect((await upload(first, bytes).expect(200)).body.summary.duplicateExisting).toBe(1);
+      await request(server())
+        .post(`/api/v1/tenants/${first.tenantId}/suppliers/import`)
+        .expect(401);
+      const reader = seedMember(first.tenantId, [READ]);
+      await upload({ ...first, token: reader.token }, bytes).expect(403);
+      await upload({ ...first, token: second.token }, bytes).expect(403);
+      expect(await harness.suppliers.findByTenant(first.tenantId)).toHaveLength(1);
+      expect(await harness.suppliers.findByTenant(second.tenantId)).toHaveLength(1);
+    });
+  });
 
   describe('golden flow: create → search with variant spellings → read → update → deactivate → activate', () => {
     it('executes the full lifecycle over HTTP and records audit trail', async () => {
