@@ -86,6 +86,17 @@ export const PERMISSION_CATALOG: readonly Permission[] = Object.freeze([
     PermissionKey.from('accounting.account.manage'),
     "Create, update, deactivate and map a company's accounts.",
   ),
+  // INV-001.4: the item register capabilities arrive with the inventory
+  // module. Reading items is separate from managing them so a reviewer or
+  // warehouse viewer can be granted the first without the second.
+  new Permission(
+    PermissionKey.from('item.read'),
+    "Read a company's items and system units of measure.",
+  ),
+  new Permission(
+    PermissionKey.from('item.manage'),
+    "Create, update, activate and deactivate a company's items.",
+  ),
 ]);
 
 /** The catalog indexed by key, built once so lookups are constant time. */

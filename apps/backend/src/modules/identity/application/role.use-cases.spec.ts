@@ -1121,7 +1121,8 @@ describe('role use cases', () => {
       const keys = outcome.valueOrThrow().map((permission) => permission.key);
       // Declaration order, so the list is stable across calls. `audit.read`
       // arrives with the Audit capability (AUD-001); the two accounting
-      // capabilities arrive with the chart-of-accounts API (ACC-001.7).
+      // capabilities arrive with the chart-of-accounts API (ACC-001.7); the
+      // two item capabilities arrive with the item API (INV-001.4).
       expect(keys).toEqual([
         'company.read',
         'company.update',
@@ -1132,6 +1133,8 @@ describe('role use cases', () => {
         'audit.read',
         'accounting.account.read',
         'accounting.account.manage',
+        'item.read',
+        'item.manage',
       ]);
       expect(app.boundary.executions).toBe(0);
     });
