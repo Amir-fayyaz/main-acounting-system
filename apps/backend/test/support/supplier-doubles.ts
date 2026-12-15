@@ -2,11 +2,11 @@ import {
   Supplier,
   type SupplierSnapshot,
 } from '../../src/modules/supplier/domain/aggregates/supplier.js';
+import type { SupplierId } from '../../src/modules/supplier/domain/value-objects/supplier-id.js';
 import {
   SupplierCodeDuplicateError,
   SupplierIdentificationDuplicateError,
 } from '../../src/modules/supplier/domain/errors/supplier.errors.js';
-import type { SupplierId } from '../../src/modules/supplier/domain/value-objects/supplier-id.js';
 import type {
   ListSuppliersCriteria,
   PaginatedSuppliersResult,
@@ -65,23 +65,13 @@ export class InMemorySupplierRepository implements SupplierRepository {
     for (const record of this.records.values()) {
       if (record.snapshot.tenantId !== supplier.tenantId) continue;
       if (record.snapshot.code.toLowerCase() === codeLower) {
-        throw new PersistenceError(PersistenceFailureKind.CONFLICT, 'Suppliers.add.code', {
-          cause: new SupplierCodeDuplicateError(supplier.code.value),
-        });
+        throw new SupplierCodeDuplicateError(supplier.code.value);
       }
       if (
         supplier.identificationNumber !== undefined &&
         record.snapshot.identificationNumber === supplier.identificationNumber.value
       ) {
-        throw new PersistenceError(
-          PersistenceFailureKind.CONFLICT,
-          'Suppliers.add.identification',
-          {
-            cause: new SupplierIdentificationDuplicateError(
-              supplier.identificationNumber?.value ?? '',
-            ),
-          },
-        );
+        throw new SupplierIdentificationDuplicateError(supplier.identificationNumber.value);
       }
     }
 
@@ -104,23 +94,13 @@ export class InMemorySupplierRepository implements SupplierRepository {
       if (record.snapshot.id === supplier.id.value) continue;
       if (record.snapshot.tenantId !== supplier.tenantId) continue;
       if (record.snapshot.code.toLowerCase() === codeLower) {
-        throw new PersistenceError(PersistenceFailureKind.CONFLICT, 'Suppliers.update.code', {
-          cause: new SupplierCodeDuplicateError(supplier.code.value),
-        });
+        throw new SupplierCodeDuplicateError(supplier.code.value);
       }
       if (
         supplier.identificationNumber !== undefined &&
         record.snapshot.identificationNumber === supplier.identificationNumber.value
       ) {
-        throw new PersistenceError(
-          PersistenceFailureKind.CONFLICT,
-          'Suppliers.update.identification',
-          {
-            cause: new SupplierIdentificationDuplicateError(
-              supplier.identificationNumber?.value ?? '',
-            ),
-          },
-        );
+        throw new SupplierIdentificationDuplicateError(supplier.identificationNumber.value);
       }
     }
 

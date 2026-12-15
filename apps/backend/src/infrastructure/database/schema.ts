@@ -25,3 +25,4 @@ export * from '../seed/persistence/seed-fixture.schema.js';
 export * from '../../modules/accounting/infrastructure/persistence/account-role.schema.js';
 export * from '../../modules/accounting/infrastructure/persistence/account-template.schema.js';
 export * from '../../modules/supplier/infrastructure/persistence/supplier.schema.js';
+export * from '../../modules/inventory/infrastructure/persistence/item.schema.js';

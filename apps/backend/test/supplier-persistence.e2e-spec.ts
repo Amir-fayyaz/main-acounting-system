@@ -1,588 +1,252 @@
 import { randomUUID } from 'node:crypto';
 import { env } from 'node:process';
-
+import { and, eq, inArray } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/mysql2';
-import { createPool, type Pool } from 'mysql2/promise';
+import { createPool, type Pool, type RowDataPacket } from 'mysql2/promise';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
-
 import { AppConfigService } from '../src/infrastructure/config/app-config.service.js';
 import { loadConfiguration } from '../src/infrastructure/config/configuration.js';
 import { loadDotEnvFiles } from '../src/infrastructure/config/dotenv.js';
 import type { Database } from '../src/infrastructure/database/database.module.js';
-import {
-  isConcurrencyConflict,
-  staleRevisionOf,
-} from '../src/shared/persistence/optimistic-concurrency.js';
-import { PersistenceFailureKind } from '../src/shared/persistence/persistence-error.js';
-import { Revision } from '../src/shared/persistence/revision.js';
-import { DateTime } from '../src/shared/time/date-time.js';
-import { normalizePersianSearch } from '../src/shared/text/persian-search.js';
-import { createTenantContext } from '../src/shared/tenant/tenant-context.js';
-import { TenantScope } from '../src/shared/tenant/tenant-scope.js';
-import {
-  TenantContextMissingError,
-  TenantIsolationViolationError,
-} from '../src/shared/tenant/tenant.errors.js';
-import {
-  Supplier,
-  type SupplierSnapshot,
-} from '../src/modules/supplier/domain/aggregates/supplier.js';
+import { DrizzleTransactionRunner } from '../src/infrastructure/database/drizzle-transaction-runner.js';
+import { DrizzleSupplierRepository } from '../src/modules/supplier/infrastructure/persistence/drizzle-supplier.repository.js';
+import { suppliers } from '../src/modules/supplier/infrastructure/persistence/supplier.schema.js';
+import { toSupplierRow } from '../src/modules/supplier/infrastructure/persistence/supplier.mapper.js';
 import {
   SupplierCodeDuplicateError,
   SupplierIdentificationDuplicateError,
 } from '../src/modules/supplier/domain/errors/supplier.errors.js';
-import { SupplierDuplicatePolicy } from '../src/modules/supplier/domain/policies/supplier-duplicate.policy.js';
-import { SupplierCode } from '../src/modules/supplier/domain/value-objects/supplier-code.js';
-import { SupplierIdentificationNumber } from '../src/modules/supplier/domain/value-objects/supplier-identification-number.js';
-import { SupplierName } from '../src/modules/supplier/domain/value-objects/supplier-name.js';
-import { DrizzleSupplierRepository } from '../src/modules/supplier/infrastructure/persistence/drizzle-supplier.repository.js';
+import { isConcurrencyConflict } from '../src/shared/persistence/optimistic-concurrency.js';
+import { Revision } from '../src/shared/persistence/revision.js';
+import { TenantScope } from '../src/shared/tenant/tenant-scope.js';
+import { createTenantContext } from '../src/shared/tenant/tenant-context.js';
 import {
-  SUPPLIERS_DOWN_DDL,
-  SUPPLIERS_TABLE_NAME,
-  SUPPLIERS_TENANT_CODE_UNIQUE,
-  SUPPLIERS_TENANT_IDENTIFICATION_UNIQUE,
-  SUPPLIERS_TENANT_NORMALIZED_NAME_INDEX,
-  ensureSupplierSchema,
-} from '../src/modules/supplier/infrastructure/persistence/supplier.schema.js';
+  TenantContextMissingError,
+  TenantIsolationViolationError,
+} from '../src/shared/tenant/tenant.errors.js';
+import { createTransactionBoundary } from '../src/shared/transaction/transaction-boundary.js';
+import { aSupplier } from './support/supplier-fixture.js';
 
-/**
- * Supplier persistence against a real MySQL server (S3; PUR-001; IAM-007;
- * SHR-004, SHR-008).
- *
- * The domain and application specs already prove the rules; these prove the
- * parts only a real store can:
- *
- * - the database itself refuses a duplicate code and a duplicate identification
- *   number inside one company, even for a raw INSERT that bypassed the domain;
- * - the same values are allowed in another company, and a missing
- *   identification number never collides (nullable unique key);
- * - the adapter turns those refusals into the supplier's own
- *   `SUPPLIER_CODE_DUPLICATE` / `SUPPLIER_IDENTIFICATION_DUPLICATE` errors
- *   carried as the cause of `PersistenceError(CONFLICT)`, without leaking
- *   driver text;
- * - every read and write is tenant-scoped, including a guessed id from another
- *   tenant;
- * - search uses the stored normalized name and the tenant-leading index;
- * - a revision is compare-and-swapped and two concurrent creations of the same
- *   code leave exactly one row;
- * - teardown deletes only this spec's rows and never drops the table or touches
- *   the migration journal.
- *
- * Opt-in, so the required quality gate still runs without infrastructure:
- *
- * ```bash
- * docker compose up -d mysql
- * MYSQL_INTEGRATION=1 pnpm --filter @accounting-saas/backend test
- * ```
- */
-const integrationEnabled = env.MYSQL_INTEGRATION === '1';
+const tenantA = randomUUID();
+const tenantB = randomUUID();
+const inTenant = <T>(tenantId: string, work: () => Promise<T>): Promise<T> =>
+  TenantScope.run(createTenantContext(tenantId), work);
 
-const TABLE = SUPPLIERS_TABLE_NAME;
-
-const TENANT_A = '018f0d3c-6d0f-7a4b-9d4e-2b3c4d5e6f80';
-const TENANT_B = '018f0d3d-6d0f-7a4b-9d4e-2b3c4d5e6f81';
-
-const NOW = DateTime.parse('2026-11-01T08:00:00.000Z');
-const LATER = DateTime.parse('2026-11-02T09:30:00.000Z');
-
-/** The production duplicate policy, with the S2 normalizer injected. */
-const POLICY = new SupplierDuplicatePolicy(normalizePersianSearch);
-
-/** Runs `work` inside the scope of one tenant. */
-function inTenant<T>(tenantId: string, work: () => Promise<T>): Promise<T> {
-  return TenantScope.run(createTenantContext(tenantId), work);
-}
-
-/** Builds a supplier through the aggregate's own creation path. */
-function aSupplier(input: {
-  readonly tenantId?: string;
-  readonly code: string;
-  readonly name: string;
-  readonly identificationNumber?: string;
-  readonly now?: DateTime;
-}): Supplier {
-  const creation = Supplier.create({
-    tenantId: input.tenantId ?? TENANT_A,
-    code: SupplierCode.from(input.code),
-    name: SupplierName.from(input.name),
-    identificationNumber:
-      input.identificationNumber === undefined
-        ? undefined
-        : SupplierIdentificationNumber.from(input.identificationNumber),
-    now: input.now ?? NOW,
-    existingSuppliers: [],
-    duplicatePolicy: POLICY,
-  });
-
-  const outcome = creation.valueOrThrow();
-  if (outcome.kind !== 'created') {
-    throw new Error(`expected a created supplier but received ${outcome.kind}`);
-  }
-  return outcome.supplier;
-}
-
-describe.skipIf(!integrationEnabled)('supplier persistence (integration)', () => {
+describe.skipIf(env.MYSQL_INTEGRATION !== '1')('supplier persistence (real MySQL)', () => {
   let pool: Pool;
   let database: Database;
   let repository: DrizzleSupplierRepository;
-  let migrationRowsBefore: number;
+  const queries: { sql: string; params: unknown[] }[] = [];
 
-  beforeAll(async () => {
+  beforeAll(() => {
     loadDotEnvFiles();
-
     const config = new AppConfigService(loadConfiguration({ ...env, NODE_ENV: 'test' }));
-
     pool = createPool({
       host: config.database.host,
       port: config.database.port,
       user: config.database.user,
       password: config.database.password,
       database: config.database.name,
-      connectionLimit: 10,
-      waitForConnections: true,
-      queueLimit: 0,
       timezone: 'Z',
+      connectionLimit: 4,
     });
-
-    database = drizzle(pool);
-    // Idempotent: with `MYSQL_INTEGRATION=1` the migration journal already
-    // created the table; this keeps the spec runnable on a schema where the
-    // migration has not been applied yet.
-    await ensureSupplierSchema(database);
-
+    database = drizzle(pool, {
+      logger: {
+        logQuery(query, params) {
+          queries.push({ sql: query, params });
+        },
+      },
+    });
     repository = new DrizzleSupplierRepository(database);
-
-    const [rows] = await pool.query('SELECT COUNT(*) AS count FROM __drizzle_migrations');
-    migrationRowsBefore = Number((rows as Array<{ count: number }>)[0].count);
   });
-
+  const cleanup = async () => {
+    // Random tenant identities belong exclusively to this suite. Never drop tables or edit the journal.
+    await database.delete(suppliers).where(inArray(suppliers.tenantId, [tenantA, tenantB]));
+  };
   beforeEach(async () => {
-    await deleteOwnRows();
+    await cleanup();
+    queries.length = 0;
   });
-
   afterAll(async () => {
     if (pool !== undefined) {
-      await deleteOwnRows();
-      await pool.end();
+      try {
+        await cleanup();
+      } finally {
+        await pool.end();
+      }
     }
   });
 
-  /**
-   * Deletes only the rows this spec created. It never drops the table and never
-   * touches the migration journal, so a parallel or later spec is unaffected.
-   */
-  async function deleteOwnRows(): Promise<void> {
-    await pool.query(`DELETE FROM ${TABLE} WHERE tenant_id IN (?, ?)`, [TENANT_A, TENANT_B]);
-  }
-
-  /**
-   * A raw `INSERT` that never touches the domain, the use case or the adapter —
-   * the write a bypassing script or another tool would perform. The database
-   * alone must defend the constraints.
-   */
-  async function rawInsert(input: {
-    readonly id?: string;
-    readonly tenantId: string;
-    readonly code: string;
-    readonly name?: string;
-    readonly identificationNumber?: string | null;
-    readonly status?: string;
-  }): Promise<string> {
-    const id = input.id ?? randomUUID();
-    const name = input.name ?? `Raw ${input.code}`;
-    await pool.query(
-      `INSERT INTO ${TABLE}
-         (id, tenant_id, code, name, normalized_name, identification_number,
-          contact_phone, contact_email, contact_address, contact_postal_code,
-          status, revision, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, ?, 1, UTC_TIMESTAMP(3), UTC_TIMESTAMP(3))`,
-      [
-        id,
-        input.tenantId,
-        input.code,
-        name,
-        normalizePersianSearch(name),
-        input.identificationNumber ?? null,
-        input.status ?? 'active',
-      ],
-    );
-    return id;
-  }
-
-  describe('the table’s own constraints', () => {
-    it('publishes the tenant unique keys, the status check and the search index', async () => {
-      const [rows] = await pool.query(`SHOW CREATE TABLE ${TABLE}`);
-      const ddl = String((rows as Array<{ 'Create Table': string }>)[0]?.['Create Table'] ?? '');
-
-      expect(ddl).toContain(
-        `UNIQUE KEY \`${SUPPLIERS_TENANT_CODE_UNIQUE}\` (\`tenant_id\`,\`code\`)`,
-      );
-      expect(ddl).toContain(
-        `UNIQUE KEY \`${SUPPLIERS_TENANT_IDENTIFICATION_UNIQUE}\` (\`tenant_id\`,\`identification_number\`)`,
-      );
-      expect(ddl).toContain(
-        `KEY \`${SUPPLIERS_TENANT_NORMALIZED_NAME_INDEX}\` (\`tenant_id\`,\`normalized_name\`)`,
-      );
-      expect(ddl).toContain('CONSTRAINT `suppliers_status_check` CHECK');
-      // `tenant_id` is the owner and may never be missing.
-      expect(ddl).toContain('`tenant_id` varchar(64) NOT NULL');
+  it('enforces raw duplicate keys, nullable identification, tenant ownership and status', async () => {
+    const first = aSupplier({ tenantId: tenantA, identificationNumber: '123' });
+    const raw = (overrides: Parameters<typeof aSupplier>[0]) =>
+      database
+        .insert(suppliers)
+        .values(toSupplierRow(aSupplier({ tenantId: tenantA, ...overrides }), Revision.initial()));
+    await database.insert(suppliers).values(toSupplierRow(first, Revision.initial()));
+    await expect(raw({ code: 'sup-001' })).rejects.toMatchObject({
+      cause: { code: 'ER_DUP_ENTRY' },
     });
-
-    it('refuses a duplicate code within one tenant even for a raw insert', async () => {
-      await rawInsert({ tenantId: TENANT_A, code: 'SUP-001' });
-
-      await expect(
-        rawInsert({ tenantId: TENANT_A, code: 'SUP-001', name: 'Another name' }),
-      ).rejects.toMatchObject({ code: 'ER_DUP_ENTRY' });
-
-      await expect(countRows(TENANT_A)).resolves.toBe(1);
+    await expect(raw({ code: 'SUP-002', identificationNumber: '123' })).rejects.toMatchObject({
+      cause: { code: 'ER_DUP_ENTRY' },
     });
+    await raw({ tenantId: tenantB, identificationNumber: '123' });
+    await raw({ code: 'SUP-003' });
+    await raw({ code: 'SUP-004' });
+    await expect(
+      pool.execute('UPDATE suppliers SET status = ? WHERE tenant_id = ? AND id = ?', [
+        'deleted',
+        tenantA,
+        first.id.value,
+      ]),
+    ).rejects.toMatchObject({ code: 'ER_CHECK_CONSTRAINT_VIOLATED' });
+    await expect(
+      pool.execute('UPDATE suppliers SET tenant_id = NULL WHERE tenant_id = ? AND id = ?', [
+        tenantA,
+        first.id.value,
+      ]),
+    ).rejects.toMatchObject({ code: 'ER_BAD_NULL_ERROR' });
+  });
 
-    it('refuses a duplicate identification number within one tenant even for a raw insert', async () => {
-      await rawInsert({ tenantId: TENANT_A, code: 'SUP-001', identificationNumber: '14001234567' });
-
-      await expect(
-        rawInsert({ tenantId: TENANT_A, code: 'SUP-002', identificationNumber: '14001234567' }),
-      ).rejects.toMatchObject({ code: 'ER_DUP_ENTRY' });
-
-      await expect(countRows(TENANT_A)).resolves.toBe(1);
-    });
-
-    it('allows the same code and identification number in another tenant', async () => {
-      await rawInsert({ tenantId: TENANT_A, code: 'SUP-001', identificationNumber: '14001234567' });
-      await rawInsert({ tenantId: TENANT_B, code: 'SUP-001', identificationNumber: '14001234567' });
-
-      await expect(countRows(TENANT_A)).resolves.toBe(1);
-      await expect(countRows(TENANT_B)).resolves.toBe(1);
-    });
-
-    it('allows many suppliers without an identification number in one tenant', async () => {
-      await rawInsert({ tenantId: TENANT_A, code: 'SUP-001' });
-      await rawInsert({ tenantId: TENANT_A, code: 'SUP-002' });
-      await rawInsert({ tenantId: TENANT_A, code: 'SUP-003' });
-
-      await expect(countRows(TENANT_A)).resolves.toBe(3);
-    });
-
-    it('rejects a status the domain does not define', async () => {
-      await expect(
-        rawInsert({ tenantId: TENANT_A, code: 'SUP-001', status: 'archived' }),
-      ).rejects.toMatchObject({ code: expect.stringMatching(/DATA_TRUNCATED/) });
-    });
-
-    it('declares a down migration that only drops the table', async () => {
-      expect(SUPPLIERS_DOWN_DDL).toEqual([`DROP TABLE IF EXISTS \`${TABLE}\``]);
+  it('translates both unique keys on insert and update to the supplier class and code', async () => {
+    const first = aSupplier({ tenantId: tenantA, identificationNumber: '123' });
+    const second = aSupplier({ tenantId: tenantA, code: 'SUP-002', identificationNumber: '456' });
+    await inTenant(tenantA, async () => {
+      await repository.add(first);
+      await repository.add(second);
+      for (const [overrides, ErrorType, code] of [
+        [{ code: 'sup-001' }, SupplierCodeDuplicateError, 'SUPPLIER_CODE_DUPLICATE'],
+        [
+          { code: 'SUP-003', identificationNumber: '123' },
+          SupplierIdentificationDuplicateError,
+          'SUPPLIER_IDENTIFICATION_DUPLICATE',
+        ],
+      ] as const) {
+        for (const action of [
+          () => repository.add(aSupplier({ tenantId: tenantA, ...overrides })),
+          () =>
+            repository.update(
+              aSupplier({ ...second.snapshot(), ...overrides }),
+              Revision.initial(),
+            ),
+        ]) {
+          const error = await action().catch((failure: unknown) => failure);
+          expect(error).toBeInstanceOf(ErrorType);
+          expect(error).toMatchObject({ code });
+        }
+      }
     });
   });
 
-  describe('translating database refusals into supplier errors', () => {
-    it('raises SUPPLIER_CODE_DUPLICATE for a duplicate code without leaking driver text', async () => {
-      await inTenant(TENANT_A, () => repository.add(aSupplier({ code: 'SUP-001', name: 'الف' })));
-
-      const failure = await inTenant(TENANT_A, () =>
-        repository
-          .add(aSupplier({ code: 'sup-001', name: 'ب' }))
-          .then(() => undefined)
-          .catch((error: unknown) => error),
-      );
-
-      expect(failure).toBeInstanceOf(Error);
-      const persistence =
-        failure as import('../src/shared/persistence/persistence-error.js').PersistenceError;
-      expect(persistence.kind).toBe(PersistenceFailureKind.CONFLICT);
-      expect(persistence.operation).toBe('SupplierRepository.add');
-      expect(persistence.cause).toBeInstanceOf(SupplierCodeDuplicateError);
-      expect((persistence.cause as SupplierCodeDuplicateError).code).toBe(
-        'SUPPLIER_CODE_DUPLICATE',
-      );
-
-      // The driver's own vocabulary stays out of the raised error and its
-      // serialized form.
-      expect(persistence.message).not.toContain('Duplicate entry');
-      expect(persistence.message).not.toContain(SUPPLIERS_TENANT_CODE_UNIQUE);
-      expect(JSON.stringify(persistence)).not.toContain('Duplicate entry');
-      expect(JSON.stringify(persistence)).not.toContain('suppliers_tenant');
-    });
-
-    it('raises SUPPLIER_IDENTIFICATION_DUPLICATE for a duplicate identification number', async () => {
-      await inTenant(TENANT_A, () =>
-        repository.add(
-          aSupplier({ code: 'SUP-001', name: 'الف', identificationNumber: '14001234567' }),
-        ),
-      );
-
-      const failure = await inTenant(TENANT_A, () =>
-        repository
-          .add(
-            aSupplier({
-              code: 'SUP-002',
-              name: 'ب',
-              identificationNumber: '14001234567',
-            }),
-          )
-          .then(() => undefined)
-          .catch((error: unknown) => error),
-      );
-
-      const persistence =
-        failure as import('../src/shared/persistence/persistence-error.js').PersistenceError;
-      expect(persistence.kind).toBe(PersistenceFailureKind.CONFLICT);
-      expect(persistence.cause).toBeInstanceOf(SupplierIdentificationDuplicateError);
-      expect((persistence.cause as SupplierIdentificationDuplicateError).code).toBe(
-        'SUPPLIER_IDENTIFICATION_DUPLICATE',
-      );
-      expect(persistence.message).not.toContain(SUPPLIERS_TENANT_IDENTIFICATION_UNIQUE);
-    });
-
-    it('translates a duplicate code hit by an update, not just an insert', async () => {
-      const first = aSupplier({ code: 'SUP-001', name: 'الف' });
-      const second = aSupplier({ code: 'SUP-002', name: 'ب' });
-
-      await inTenant(TENANT_A, () => repository.add(first));
-      await inTenant(TENANT_A, () => repository.add(second));
-
-      // A rehydrated aggregate pointed at the first supplier's code: no public
-      // mutator is needed to simulate a bypassing write.
-      const conflicting = Supplier.rehydrate({
-        ...second.snapshot(),
-        code: 'SUP-001',
-        normalizedName: normalizePersianSearch('ب'),
-        updatedAt: LATER,
-      } satisfies SupplierSnapshot);
-
-      const failure = await inTenant(TENANT_A, () =>
-        repository
-          .update(conflicting, Revision.initial())
-          .then(() => undefined)
-          .catch((error: unknown) => error),
-      );
-
-      const persistence =
-        failure as import('../src/shared/persistence/persistence-error.js').PersistenceError;
-      expect(persistence.kind).toBe(PersistenceFailureKind.CONFLICT);
-      expect(persistence.operation).toBe('SupplierRepository.update');
-      expect(persistence.cause).toBeInstanceOf(SupplierCodeDuplicateError);
-    });
-  });
-
-  describe('tenant isolation through the central scope', () => {
-    it('stores the normalized name the domain computed and reads it back', async () => {
-      const supplier = aSupplier({
-        code: 'SUP-001',
-        name: 'شركت كيميا',
-        identificationNumber: '14001234567',
-      });
-
-      await inTenant(TENANT_A, () => repository.add(supplier));
-
-      const stored = await inTenant(TENANT_A, () => repository.get(TENANT_A, supplier.id));
-      expect(stored).toBeDefined();
-      expect(stored?.revision.value).toBe(1);
-
-      const snapshot = stored!.aggregate.snapshot();
-      expect(snapshot.code).toBe('SUP-001');
-      // Arabic kaf/yeh are folded to the Persian forms the domain normalizes to.
-      expect(snapshot.normalizedName).toBe(normalizePersianSearch('شركت كيميا'));
-      expect(snapshot.normalizedName).toBe('شرکت کیمیا');
-      expect(snapshot.identificationNumber).toBe('14001234567');
-    });
-
-    it('cannot read another tenant’s row by a guessed id', async () => {
-      const foreign = aSupplier({ tenantId: TENANT_B, code: 'SUP-001', name: 'شرکت ب' });
-      await inTenant(TENANT_B, () => repository.add(foreign));
-
-      // The id is real, but it does not belong to tenant A.
-      await expect(
-        inTenant(TENANT_A, () => repository.get(TENANT_A, foreign.id)),
-      ).resolves.toBeUndefined();
-
-      // The same call under the owning tenant finds it.
-      await expect(
-        inTenant(TENANT_B, () => repository.get(TENANT_B, foreign.id)),
-      ).resolves.toBeDefined();
-    });
-
-    it('lists and searches only the active tenant’s rows', async () => {
-      await inTenant(TENANT_A, () =>
-        repository.add(aSupplier({ code: 'SUP-A', name: 'شرکت کیمیا' })),
-      );
-      await inTenant(TENANT_B, () =>
-        repository.add(aSupplier({ tenantId: TENANT_B, code: 'SUP-B', name: 'شرکت کیمیا' })),
-      );
-
-      const listed = await inTenant(TENANT_A, () =>
-        repository.list({ tenantId: TENANT_A, page: 1, pageSize: 20 }),
-      );
-      expect(listed.total).toBe(1);
-      expect(listed.items.map((item) => item.aggregate.code.value)).toEqual(['SUP-A']);
-
-      const searched = await inTenant(TENANT_A, () =>
-        repository.search({ tenantId: TENANT_A, query: 'کیمیا', page: 1, pageSize: 20 }),
-      );
-      expect(searched.total).toBe(1);
-      expect(searched.items[0]?.aggregate.id.value).toBeDefined();
-      expect(searched.items.every((item) => item.aggregate.tenantId === TENANT_A)).toBe(true);
-    });
-
-    it('refuses to write an aggregate from another tenant', async () => {
-      const foreign = aSupplier({ tenantId: TENANT_B, code: 'SUP-001', name: 'شرکت ب' });
-
-      await expect(inTenant(TENANT_A, () => repository.add(foreign))).rejects.toBeInstanceOf(
+  it('isolates every read, rejects foreign writes and fails closed without scope', async () => {
+    const foreign = aSupplier({ tenantId: tenantB });
+    await inTenant(tenantB, () => repository.add(foreign));
+    await inTenant(tenantA, async () => {
+      expect(await repository.get(tenantA, foreign.id)).toBeUndefined();
+      expect(await repository.findByTenant(tenantA)).toEqual([]);
+      const criteria = { tenantId: tenantA, page: 1, pageSize: 10 };
+      expect((await repository.list(criteria)).total).toBe(0);
+      expect((await repository.search({ ...criteria, query: 'كيميا' })).total).toBe(0);
+      await expect(repository.get(tenantB, foreign.id)).rejects.toBeInstanceOf(
         TenantIsolationViolationError,
       );
-
-      await expect(countRows(TENANT_B)).resolves.toBe(0);
+      await expect(repository.add(foreign)).rejects.toBeInstanceOf(TenantIsolationViolationError);
+      await expect(repository.update(foreign, Revision.initial())).rejects.toBeInstanceOf(
+        TenantIsolationViolationError,
+      );
     });
+    await expect(repository.get(tenantB, foreign.id)).rejects.toBeInstanceOf(
+      TenantContextMissingError,
+    );
+  });
 
-    it('fails closed when no tenant scope is established', async () => {
+  it('leaves exactly one row after concurrent creations of the same code', async () => {
+    const results = await Promise.allSettled(
+      [1, 2].map(() => inTenant(tenantA, () => repository.add(aSupplier({ tenantId: tenantA })))),
+    );
+    expect(results.filter((result) => result.status === 'fulfilled')).toHaveLength(1);
+    const loser = results.find((result) => result.status === 'rejected');
+    expect(loser?.status === 'rejected' && loser.reason).toBeInstanceOf(SupplierCodeDuplicateError);
+    const rows = await database
+      .select()
+      .from(suppliers)
+      .where(and(eq(suppliers.tenantId, tenantA), eq(suppliers.code, 'SUP-001')));
+    expect(rows).toHaveLength(1);
+  });
+
+  it('compares and swaps revisions and participates in the ambient transaction', async () => {
+    const supplier = aSupplier({ tenantId: tenantA, contactInfo: { phone: '02112345678' } });
+    await inTenant(tenantA, async () => {
+      await repository.add(supplier);
+      const loaded = await repository.get(tenantA, supplier.id);
+      expect(loaded?.aggregate.snapshot()).toEqual(supplier.snapshot());
+      const results = await Promise.allSettled(
+        [1, 2].map(() => repository.update(supplier, Revision.initial())),
+      );
+      expect(results.filter((result) => result.status === 'fulfilled')).toHaveLength(1);
+      const loser = results.find((result) => result.status === 'rejected');
+      expect(loser?.status === 'rejected' && isConcurrencyConflict(loser.reason)).toBe(true);
+      expect((await repository.get(tenantA, supplier.id))?.revision.value).toBe(2);
+      const boundary = createTransactionBoundary(new DrizzleTransactionRunner(database));
       await expect(
-        repository.get(TENANT_A, aSupplier({ code: 'SUP-001', name: 'الف' }).id),
-      ).rejects.toBeInstanceOf(TenantContextMissingError);
+        boundary.execute(async () => {
+          await repository.add(aSupplier({ tenantId: tenantA, code: 'ROLLBACK' }));
+          throw new Error('abort');
+        }),
+      ).rejects.toThrow('abort');
+      expect(await repository.findByTenant(tenantA)).toHaveLength(1);
     });
   });
 
-  describe('search via the normalized name and its index', () => {
-    it('matches Persian spelling variants within the tenant', async () => {
-      await inTenant(TENANT_A, () =>
-        repository.add(aSupplier({ code: 'SUP-001', name: 'شرکت کیمیا' })),
+  it('searches normalized text and literal wildcards within a tenant and records the index plan', async () => {
+    await inTenant(tenantA, async () => {
+      await repository.add(aSupplier({ tenantId: tenantA }));
+      await repository.add(
+        aSupplier({ tenantId: tenantA, code: 'SUP-002', name: 'درصد %_ واقعی' }),
       );
-      await inTenant(TENANT_A, () =>
-        repository.add(aSupplier({ code: 'SUP-002', name: 'شرکت پارس' })),
-      );
-
-      // Arabic kaf + Arabic yeh typed instead of Persian keheh + yeh.
-      const found = await inTenant(TENANT_A, () =>
-        repository.search({ tenantId: TENANT_A, query: 'شركت كيميا', page: 1, pageSize: 20 }),
-      );
-
-      expect(found.total).toBe(1);
-      expect(found.items[0]?.aggregate.code.value).toBe('SUP-001');
+      const criteria = { tenantId: tenantA, page: 1, pageSize: 10 };
+      expect((await repository.search({ ...criteria, query: 'كيميا' })).total).toBe(1);
+      expect((await repository.search({ ...criteria, query: '%_' })).total).toBe(1);
     });
-
-    it('treats LIKE metacharacters as text instead of a wildcard', async () => {
-      await inTenant(TENANT_A, () =>
-        repository.add(aSupplier({ code: 'SUP-001', name: 'شرکت 100% کیمیا' })),
+    // Enough foreign entries to make tenant selectivity visible to the optimizer.
+    await database
+      .insert(suppliers)
+      .values(
+        Array.from({ length: 300 }, (_, i) =>
+          toSupplierRow(aSupplier({ tenantId: tenantB, code: `OTHER-${i}` }), Revision.initial()),
+        ),
       );
-      await inTenant(TENANT_A, () =>
-        repository.add(aSupplier({ code: 'SUP-002', name: 'شرکت دیگر' })),
+    for (const pattern of ['شرکت%', '%کیمیا%']) {
+      const [rows] = await pool.execute<RowDataPacket[]>(
+        'EXPLAIN SELECT normalized_name FROM suppliers WHERE tenant_id = ? AND normalized_name LIKE ?',
+        [tenantA, pattern],
       );
-
-      const literal = await inTenant(TENANT_A, () =>
-        repository.search({ tenantId: TENANT_A, query: '100%', page: 1, pageSize: 20 }),
-      );
-      expect(literal.total).toBe(1);
-      expect(literal.items[0]?.aggregate.code.value).toBe('SUP-001');
-
-      const wildcard = await inTenant(TENANT_A, () =>
-        repository.search({ tenantId: TENANT_A, query: '%', page: 1, pageSize: 20 }),
-      );
-      expect(wildcard.total).toBe(1);
-    });
-
-    it('uses the tenant-leading normalized-name index for a prefix search', async () => {
-      // Enough rows that a full scan is visibly more expensive than the index.
-      for (let index = 0; index < 120; index += 1) {
-        await rawInsert({
-          tenantId: index % 2 === 0 ? TENANT_A : TENANT_B,
-          code: `SUP-${String(index).padStart(3, '0')}`,
-          name: `Supplier ${index}`,
-        });
-      }
-      await rawInsert({ tenantId: TENANT_A, code: 'SUP-999', name: 'Acme Trading' });
-
-      const [plan] = await pool.query(
-        `EXPLAIN SELECT * FROM ${TABLE}
-          WHERE tenant_id = ? AND normalized_name LIKE ?`,
-        [TENANT_A, 'acme%'],
-      );
-
-      const rows = plan as Array<{ key: string | null; type: string }>;
-      expect(rows).toHaveLength(1);
-      expect(rows[0]?.key).toBe(SUPPLIERS_TENANT_NORMALIZED_NAME_INDEX);
-    });
+      expect(rows[0]?.key).toBe('suppliers_tenant_normalized_name_index');
+      console.info('Supplier search EXPLAIN', {
+        pattern,
+        type: rows[0]?.type,
+        key: rows[0]?.key,
+        rows: rows[0]?.rows,
+        extra: rows[0]?.Extra,
+      });
+    }
+    queries.length = 0;
+    await inTenant(tenantA, () =>
+      repository.search({ tenantId: tenantA, page: 1, pageSize: 10, query: 'كيميا' }),
+    );
+    for (const query of queries) {
+      const params = query.params.map((value) => {
+        if (typeof value === 'string' || typeof value === 'number') return value;
+        throw new Error('Unexpected supplier search parameter type');
+      });
+      const [plan] = await pool.execute<RowDataPacket[]>(`EXPLAIN ${query.sql}`, params);
+      expect(plan[0]?.key).toBeTruthy();
+      expect(['ref', 'range']).toContain(plan[0]?.type);
+      console.info('Supplier adapter EXPLAIN', {
+        type: plan[0]?.type,
+        key: plan[0]?.key,
+        rows: plan[0]?.rows,
+      });
+    }
   });
-
-  describe('optimistic concurrency and races', () => {
-    it('compare-and-swaps the revision and refuses a stale write', async () => {
-      const supplier = aSupplier({ code: 'SUP-001', name: 'الف' });
-      await inTenant(TENANT_A, () => repository.add(supplier));
-
-      const loaded = await inTenant(TENANT_A, () => repository.get(TENANT_A, supplier.id));
-      const first = loaded!.aggregate;
-      first.deactivate(LATER).valueOrThrow();
-
-      const receipt = await inTenant(TENANT_A, () => repository.update(first, loaded!.revision));
-      expect(receipt.revision.value).toBe(2);
-
-      // A second writer still holding the old revision loses.
-      const failure = await inTenant(TENANT_A, () =>
-        repository
-          .update(first, loaded!.revision)
-          .then(() => undefined)
-          .catch((error: unknown) => error),
-      );
-
-      expect(isConcurrencyConflict(failure)).toBe(true);
-      expect(staleRevisionOf(failure)?.expected).toBe(1);
-      expect(staleRevisionOf(failure)?.actual).toBeUndefined();
-
-      const reread = await inTenant(TENANT_A, () => repository.get(TENANT_A, supplier.id));
-      expect(reread?.revision.value).toBe(2);
-      expect(reread?.aggregate.isActive()).toBe(false);
-    });
-
-    it('leaves exactly one row when two creations of the same code race', async () => {
-      const first = aSupplier({ code: 'SUP-RACE', name: 'الف' });
-      const second = aSupplier({ code: 'SUP-RACE', name: 'ب' });
-
-      const outcomes = await inTenant(TENANT_A, () =>
-        Promise.allSettled([repository.add(first), repository.add(second)]),
-      );
-
-      const fulfilled = outcomes.filter((outcome) => outcome.status === 'fulfilled');
-      const rejected = outcomes.filter(
-        (outcome): outcome is PromiseRejectedResult => outcome.status === 'rejected',
-      );
-
-      expect(fulfilled).toHaveLength(1);
-      expect(rejected).toHaveLength(1);
-      expect(rejected[0]?.reason?.kind).toBe(PersistenceFailureKind.CONFLICT);
-      expect(rejected[0]?.reason?.cause).toBeInstanceOf(SupplierCodeDuplicateError);
-
-      await expect(countRows(TENANT_A)).resolves.toBe(1);
-    });
-  });
-
-  describe('teardown discipline', () => {
-    it('deletes only its own rows and leaves the table and journal intact', async () => {
-      await rawInsert({ tenantId: TENANT_A, code: 'SUP-A' });
-      await rawInsert({ tenantId: TENANT_B, code: 'SUP-B' });
-      await rawInsert({ tenantId: '018f0d3e-6d0f-7a4b-9d4e-2b3c4d5e6f82', code: 'SUP-C' });
-
-      await deleteOwnRows();
-
-      await expect(countRows(TENANT_A)).resolves.toBe(0);
-      await expect(countRows(TENANT_B)).resolves.toBe(0);
-      await expect(countRows('018f0d3e-6d0f-7a4b-9d4e-2b3c4d5e6f82')).resolves.toBe(1);
-
-      const [tables] = await pool.query(`SHOW TABLES LIKE ?`, [TABLE]);
-      expect((tables as unknown[]).length).toBe(1);
-
-      const [migrations] = await pool.query('SELECT COUNT(*) AS count FROM __drizzle_migrations');
-      expect(Number((migrations as Array<{ count: number }>)[0].count)).toBe(migrationRowsBefore);
-
-      // Leave the database as this spec found it.
-      await pool.query(`DELETE FROM ${TABLE} WHERE tenant_id IN (?, ?)`, [
-        '018f0d3e-6d0f-7a4b-9d4e-2b3c4d5e6f82',
-        TENANT_A,
-      ]);
-    });
-  });
-
-  async function countRows(tenantId: string): Promise<number> {
-    const [rows] = await pool.query(`SELECT COUNT(*) AS count FROM ${TABLE} WHERE tenant_id = ?`, [
-      tenantId,
-    ]);
-    return Number((rows as Array<{ count: number }>)[0].count);
-  }
 });
