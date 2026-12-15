@@ -134,6 +134,82 @@ never a table drop.
 Integration tests delete only their own rows (by tenant id). They **never**
 drop tables or touch the migration journal.
 
+## Application Use Cases (INV-001.3)
+
+All item operations read the tenant from `TenantScope`; the domain receives it
+explicitly. Expected failures are returned as `Result` with the item error codes
+(`ITEM_CODE_DUPLICATE`, `ITEM_BARCODE_DUPLICATE`, `ITEM_NOT_FOUND`,
+`ITEM_INACTIVE`, `ITEM_UNIT_INVALID`, `ITEM_UNIT_IMMUTABLE`,
+`ITEM_ALREADY_ACTIVE`, `ITEM_ALREADY_INACTIVE`, `ITEM_PERMISSION_DENIED`).
+
+### Use cases
+
+- `CreateItemUseCase` — validates code, name, unit and optional barcode/description;
+  calls the duplicate policy; returns `{ status: 'possible_duplicates', duplicates }`
+  without creating when the normalized name matches an existing item, unless
+  `confirmDuplicate: true` is supplied. Duplicate code/barcode always fail.
+- `UpdateItemUseCase` — updates name, description and barcode only. Passing a
+  different `unit` is refused with `ITEM_UNIT_IMMUTABLE`; an unknown unit is
+  `ITEM_UNIT_INVALID`. Requires the current revision; a stale revision is
+  refused with `CONFLICT`.
+- `DeactivateItemUseCase` / `ActivateItemUseCase` — lifecycle transitions with
+  revision checking; an item is never deleted.
+- `GetItemByIdUseCase`, `ListItemsUseCase` (page/pageSize/status filter),
+  `SearchItemsUseCase` (Persian-normalized text search).
+- `FindSimilarItemsUseCase` — ranked candidates for a free-text description:
+  exact normalized match first, then prefix, then contains; ties ordered by
+  item code; bounded by `limit` (default 10, max 50) and tenant-scoped.
+  `status` optionally narrows to active or inactive items.
+
+### Writes, roles and audit
+
+Every write runs inside one `TransactionBoundary` with its audit entry recorded
+in the same boundary. Writes are authorized through `ItemAuthorizationPort`
+(role-based implementation accepts `item.manage` / `inventory.manage`, `*`, or
+the admin/owner/accountant/warehouse_keeper roles). A refused write records an
+`outcome: 'denied'` audit entry before the boundary opens, so it survives rollback
+of the main transaction. The audit actor always comes from `ActorScope`, never
+from the command payload. Conflict failures from persistence are translated by
+walking their cause chain to `ItemCodeDuplicateError` / `ItemBarcodeDuplicateError`
+(or the shared `ConflictError` for stale revisions) so the same domain error is
+returned for in-memory and database checks.
+
+### Lookup contract for other modules
+
+Import from `inventory/public-api.ts` only:
+
+```ts
+import { ItemLookupService, type ItemLookupPort } from '../inventory/public-api.js';
+
+const result = await lookup.resolveActive(tenantId, itemId);
+// Ok: { id, code, name, unit }
+// Fail: ITEM_NOT_FOUND (unknown id, malformed id, or another tenant's item)
+//       ITEM_INACTIVE (exists in this tenant but is inactive)
+```
+
+`ItemLookupService` is the only exported way for other modules to resolve an
+item's usability and unit. `FindSimilarItemsUseCase` and `FindSimilarItemsQuery`
+are also published from `public-api.ts` for AGT-003 matching; internals are not
+part of that surface.
+
+### Units of measure (system list v1)
+
+`piece`, `kilogram`, `gram`, `meter`, `liter`, `box`, `pack` — from
+`ITEM_UNITS`. No tenant-defined units or conversions exist in v1; the list lives
+in `domain/value-objects/unit-of-measure.ts`.
+
+### Duplicate and search rules
+
+- Same tenant: code (case-insensitive) and present barcode are hard conflicts;
+  normalized name equality is a possible duplicate requiring explicit
+  confirmation on create.
+- Different tenants may share any data.
+- Both creation and update use the shared PUR-001 normalizer
+  (`normalizePersianSearch`) for stored normalized names and comparisons.
+- Search normalizes Arabic/Persian letter variants, Persian/Arabic-Indic digits,
+  ZWNJ/diacritics and extra spaces, so `کاغذ A4` is found by `كاغذ A4` and
+  `کاغذ a4`.
+
 ## Tests
 
 ```sh
