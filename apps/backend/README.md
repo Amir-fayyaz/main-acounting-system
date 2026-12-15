@@ -208,8 +208,60 @@ requires explicit confirmation before creation. Tenant identity and all times
 are explicit domain inputs. Deactivation preserves the record; `assertActive`
 refuses new operations on an inactive item with `ITEM_INACTIVE`.
 
-See `src/modules/inventory/README.md` for the domain decisions and the reusable
-fixture at `test/support/item-fixture.ts`.
+### Lookup contract for other modules (INV-001.3)
+
+Purchase, stock movements and the invoice agent resolve an item only through
+the inventory module's published contract (`src/modules/inventory/public-api.ts`):
+
+```ts
+import { ItemLookupService, type ItemLookupPort } from '../inventory/public-api.js';
+
+const result = await lookup.resolveActive(tenantId, itemId);
+// Ok:   { id, code, name, unit }
+// Fail: ITEM_NOT_FOUND (unknown/malformed id or another tenant's item)
+//       ITEM_INACTIVE  (exists in this tenant but is inactive)
+```
+
+`FindSimilarItemsUseCase` / `FindSimilarItemsQuery` are also published there for
+AGT-003 matching. Results are ranked exact normalized match -> prefix ->
+contains, ties broken by item code, bounded by `limit` (default 10, max 50).
+
+### Item API (INV-001.4)
+
+All routes are nested under the verified tenant
+(`/api/v1/tenants/:tenantId/items`). Tenant identity comes from the route and
+membership only; a `tenantId` in the body or query is rejected by the global
+validation whitelist as `400 VALIDATION_FAILED`.
+
+| Method & path                    | Capability    | Result                                            |
+| -------------------------------- | ------------- | ------------------------------------------------- |
+| `POST /items`                    | `item.manage` | `201 { status: 'created', item }` or `200` review |
+| `GET /items`                     | `item.read`   | paginated list; `search` text and `status` filter |
+| `GET /items/units`               | `item.read`   | paginated system unit codes                       |
+| `GET /items/:itemId`             | `item.read`   | item representation                               |
+| `PATCH /items/:itemId`           | `item.manage` | updated item; requires `expectedRevision`         |
+| `POST /items/:itemId/deactivate` | `item.manage` | inactive item; requires `expectedRevision`        |
+| `POST /items/:itemId/activate`   | `item.manage` | active item; requires `expectedRevision`          |
+
+- **Possible duplicate is not an error.** When the normalized name matches an
+  existing item and `confirmDuplicate` is absent/false, `POST /items` returns
+  `200 { status: 'possible_duplicates', duplicates: [{ id, code, name, normalizedName, barcode }] }`
+  and creates nothing. Retrying with `confirmDuplicate: true` creates the item.
+- **Hard conflicts are errors.** Duplicate code/barcode is `409` with
+  `ITEM_CODE_DUPLICATE` / `ITEM_BARCODE_DUPLICATE`. Invalid unit is
+  `400 ITEM_UNIT_INVALID`. Sending a different `unit` on update is
+  `422 ITEM_UNIT_IMMUTABLE`. Missing item is `404 ITEM_NOT_FOUND`. Lifecycle
+  repeats are `422 ITEM_ALREADY_ACTIVE` / `ITEM_ALREADY_INACTIVE`, and stale
+  revisions are `409 CONFLICT`.
+- **Search** normalizes Persian/Arabic letter variants, digit variants, ZWNJ and
+  extra spaces, so `کاغذ A4` is found by `كاغذ A4` and `کاغذ  a4`.
+- **No deletion endpoint.** An item is deactivated and remains readable.
+- Every write is audited (`item.create`, `item.update`, `item.deactivate`,
+  `item.activate`); the actor comes from the verified request context, never the
+  body. `item.read` and `item.manage` are registered in the permission catalog.
+
+See `src/modules/inventory/README.md` for the domain decisions, persistence
+notes, and the reusable fixture at `test/support/item-fixture.ts`.
 
 ## Commands
 

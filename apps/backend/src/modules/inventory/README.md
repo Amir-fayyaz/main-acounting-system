@@ -210,6 +210,21 @@ in `domain/value-objects/unit-of-measure.ts`.
   ZWNJ/diacritics and extra spaces, so `کاغذ A4` is found by `كاغذ A4` and
   `کاغذ a4`.
 
+## Presentation / API (INV-001.4)
+
+`presentation/controllers/items.controller.ts` exposes under
+`/api/v1/tenants/:tenantId/items`: create, list/search, units, get by id, update,
+deactivate and activate. Every route declares `@Authorize` with `item.manage`
+(writes) or `item.read` (reads) and `tenantParam: 'tenantId'`; tenant identity
+comes only from the verified context, and `tenantId` in the body/query is
+rejected by the global validation pipe. Possible duplicates return
+`200 { status: 'possible_duplicates', duplicates }`; hard conflicts and domain
+rules keep their own error codes via the global filter. Swagger documents
+request, success, and error examples for every operation.
+`infrastructure/inventory.module.ts` wires the repository, Drizzle adapter,
+transaction boundary, audit contract, and exports `ITEM_LOOKUP_PORT` and
+`FindSimilarItemsUseCase`.
+
 ## Tests
 
 ```sh

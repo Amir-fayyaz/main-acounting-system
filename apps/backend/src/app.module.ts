@@ -19,6 +19,7 @@ import { AuthorizationModule } from './modules/identity/infrastructure/authoriza
 import { UserModule } from './modules/identity/infrastructure/user.module.js';
 import { MembershipModule } from './modules/identity/infrastructure/membership.module.js';
 import { RoleModule } from './modules/identity/infrastructure/role.module.js';
+import { InventoryModule } from './modules/inventory/infrastructure/inventory.module.js';
 import { SupplierModule } from './modules/supplier/infrastructure/supplier.module.js';
 
 /**
@@ -83,6 +84,7 @@ import { SupplierModule } from './modules/supplier/infrastructure/supplier.modul
     AuthorizationModule,
     AuditModule,
     AccountingModule,
+    InventoryModule,
     SupplierModule,
   ],
   providers: [
